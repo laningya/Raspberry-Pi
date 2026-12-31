@@ -1,50 +1,66 @@
 #!/bin/bash
 
 # ==================== 配置区域 ====================
-REMOTE_USER="root"                       # 生产服务器用户名
-REMOTE_HOST="你的生产机IP"                 # 生产服务器 IP
-REMOTE_PORT="22"                         # 生产服务器 SSH 端口
-REMOTE_BACKUP_ROOT="/root/docker_backups" # 生产机上备份文件存放的总目录
-LOCAL_BACKUP_ROOT="/home/backup/docker"  # 备份机本地存放的总目录
-
-LOG_FILE="/var/log/docker_rsync_pull.log"
-KEEP_DAYS_LOCAL=30                       # 备份机本地保留 30 天的数据
+REMOTE_USER="root"
+REMOTE_HOST="你的生产机IP"
+REMOTE_PORT="22"
+REMOTE_BACKUP_ROOT="/root/docker_backups"  # 与生产机 BACKUP_ROOT 一致
+LOCAL_BACKUP_ROOT="/home/backup/docker"    # 本机保存目录
+KEEP_DAYS_LOCAL=365             # 含今天，按源文件修改日期计算
+LOG_DIR="/var/log/docker-backup"
+LOG_KEEP_DAYS=30
 # ==================================================
 
-# 确保日志文件和本地目录存在
-[ ! -f "$LOG_FILE" ] && touch "$LOG_FILE"
-mkdir -p "$LOCAL_BACKUP_ROOT"
-
-# 定义一个同时输出到屏幕和日志的函数
-log_message() {
-    echo "$1" | tee -a "$LOG_FILE"
-}
-
-log_message "=================================================="
-log_message "===== 开始异地同步任务：$(date '+%Y-%m-%d %H:%M:%S') ====="
-log_message "=================================================="
-log_message "📡 正在连接生产服务器 ${REMOTE_HOST}..."
-
-# 执行 rsync 同步
-# 这里让 rsync 自身的详细输出去日志，但关键状态通过 echo 提示给用户
-log_message "📦 开始拉取备份文件并保持目录结构..."
-
-rsync -avz -e "ssh -p $REMOTE_PORT" \
-    "$REMOTE_USER@$REMOTE_HOST:$REMOTE_BACKUP_ROOT/" \
-    "$LOCAL_BACKUP_ROOT" >> "$LOG_FILE" 2>&1
-
-# 检查同步结果
-if [ $? -eq 0 ]; then
-    log_message "✅ [成功] 所有服务数据已安全同步到本地目录: $LOCAL_BACKUP_ROOT"
-    
-    log_message "🧹 开始检查并清理本地 $KEEP_DAYS_LOCAL 天前的过期旧文件..."
-    # 清理旧文件的过程输出到日志
-    find "$LOCAL_BACKUP_ROOT" -type f -mtime +$KEEP_DAYS_LOCAL -name "*.tar.gz" -exec rm -v {} \; >> "$LOG_FILE" 2>&1
-    log_message "✅ [成功] 过期文件清理完毕。"
-else
-    log_message "❌ [失败] 同步过程中出现错误！请查看日志获取详细报错: $LOG_FILE"
+if [[ ! $KEEP_DAYS_LOCAL =~ ^[1-9][0-9]*$ || ! $LOG_KEEP_DAYS =~ ^[1-9][0-9]*$ ]]; then
+    echo "备份和日志保留天数必须为正整数" >&2
+    exit 1
 fi
 
-log_message "=================================================="
-log_message "===== 同步任务结束：$(date '+%Y-%m-%d %H:%M:%S') ====="
-log_message "=================================================="
+LOG_FILE="$LOG_DIR/rsync-$(date +%F).log"
+mkdir -p "$LOG_DIR" "$LOCAL_BACKUP_ROOT" || exit 1
+exec 2>>"$LOG_FILE" || exit 1
+
+log() {
+    printf '%(%F %T)T %s\n' -1 "$*" | tee -a "$LOG_FILE"
+}
+
+result=0
+log "开始从 $REMOTE_HOST 拉取备份"
+if ! find "$LOG_DIR" -maxdepth 1 -daystart -type f -regextype posix-extended \
+    -regex '.*/rsync-[0-9]{4}-[0-9]{2}-[0-9]{2}\.log' -mtime "+$((LOG_KEEP_DAYS - 1))" -delete; then
+    log "清理同步旧日志失败"
+    result=1
+fi
+
+# 压缩包无需再次压缩。中断的文件单独保存，下次可复用已传输的部分。
+# 不使用 --delete，生产机清理历史备份不会影响本机的保留期。
+rsync -a --stats --exclude='*.tmp' --partial-dir=.rsync-partial \
+    -e "ssh -p $REMOTE_PORT -o Compression=no" \
+    "$REMOTE_USER@$REMOTE_HOST:$REMOTE_BACKUP_ROOT/" \
+    "$LOCAL_BACKUP_ROOT/" >>"$LOG_FILE"
+sync_status=$?
+if (( sync_status != 0 )); then
+    log "同步失败，rsync 退出码 $sync_status，跳过备份清理。详见 $LOG_FILE"
+    exit "$sync_status"
+fi
+
+# 只清理本脚本对应的 服务名/服务名-backup-日期.tar.gz，保留手工归档。
+archive_pattern='.*/([^/]+)/\1-backup-[0-9]{4}-[0-9]{2}-[0-9]{2}\.tar\.gz'
+if removed=$(find "$LOCAL_BACKUP_ROOT" -mindepth 2 -maxdepth 2 -daystart -type f \
+    -regextype posix-extended -regex "$archive_pattern" \
+    -mtime "+$((KEEP_DAYS_LOCAL - 1))" -delete -printf '.'); then
+    log "清理过期备份 ${#removed} 份，保留最近 $KEEP_DAYS_LOCAL 天"
+else
+    log "清理本地过期备份失败"
+    result=1
+fi
+
+# 同步成功后清除一周未更新的断点文件，避免源文件下线后长期占用空间。
+if ! find "$LOCAL_BACKUP_ROOT" -mindepth 3 -maxdepth 3 -type f \
+    -path '*/.rsync-partial/*.tar.gz' -mtime +6 -delete; then
+    log "清理过期断点文件失败"
+    result=1
+fi
+
+log "异地同步结束，耗时 $SECONDS 秒，退出码 $result"
+exit "$result"
